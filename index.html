@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Camera Overlay Tracing</title>
+  <style>
+    :root { --bg: #0b0e13; --card: #121622; --text: #e8ecf1; --muted: #9aa3b2; --accent: #6aa9ff; }
+    html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji"; }
+    .app { display: grid; grid-template-rows: auto 1fr auto; height: 100%; }
+    header { padding: 12px 14px; background: linear-gradient(180deg, rgba(255,255,255,0.03), rgba(0,0,0,0)); position: sticky; top: 0; z-index: 4; }
+    header h1 { font-size: 18px; margin: 0 0 6px; }
+    header p { margin: 0; color: var(--muted); font-size: 13px; }
+
+    .stage-wrap { position: relative; width: 100%; height: 100%; overflow: hidden; background: #000; }
+    video#cam { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+
+    /* Overlay container to allow transforms */
+    .overlay { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%) scale(1) rotate(0deg); transform-origin: center center; touch-action: none; display: inline-block; }
+    .overlay img { display: block; max-width: 75vw; max-height: 75vh; width: auto; height: auto; opacity: 0.6; filter: drop-shadow(0 0 0 rgba(0,0,0,0.6)); border-radius: 12px; }
+    .overlay.hidden { display: none; }
+
+    /* Controls */
+    .controls { position: sticky; bottom: 0; z-index: 5; background: linear-gradient(180deg, rgba(0,0,0,0), rgba(0,0,0,0.6) 30%, rgba(0,0,0,0.85)); padding: 12px; display: grid; gap: 10px; backdrop-filter: blur(6px); }
+    .row { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
+    .btns { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 8px; }
+    button, label.file { border: 1px solid rgba(255,255,255,0.12); background: var(--card); color: var(--text); padding: 10px 12px; border-radius: 14px; font-weight: 600; font-size: 14px; box-shadow: 0 8px 24px rgba(0,0,0,0.25); cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+    .hint { font-size: 12px; color: var(--muted); text-align: center; }
+    .badger { position: absolute; right: 10px; top: 10px; background: rgba(0,0,0,0.55); color: #fff; padding: 4px 8px; border-radius: 999px; font-size: 12px; z-index: 6; }
+
+    .ghost { position:absolute; inset:0; pointer-events:none; border:2px dashed rgba(255,255,255,0.12); border-radius: 16px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>Camera Overlay Tracing</h1>
+      <p>Carica un'immagine, avvia la fotocamera e sovrapponila regolando opacità, posizione, zoom e rotazione.</p>
+    </header>
+
+    <div class="stage-wrap" id="stage">
+      <video id="cam" playsinline autoplay muted></video>
+      <div class="overlay hidden" id="overlay">
+        <img id="overlayImg" alt="overlay" />
+      </div>
+      <div class="badger" id="status">off</div>
+      <div class="ghost" aria-hidden="true"></div>
+    </div>
+
+    <div class="controls">
+      <div class="row">
+        <label class="file" for="file">📷 Scegli immagine</label>
+        <input hidden id="file" type="file" accept="image/*" />
+        <button id="clearImg" title="Rimuovi immagine" disabled>❌ Rimuovi</button>
+      </div>
+
+      <div class="row">
+        <span style="font-size:13px;color:var(--muted)">Opacità</span>
+        <output id="opOut">60%</output>
+      </div>
+      <input id="opacity" type="range" min="0" max="100" value="60" />
+
+      <div class="btns">
+        <button id="start">▶️ Avvia camera</button>
+        <button id="stop" disabled>⏹️ Stop</button>
+        <button id="flip" disabled>🔄 Inverti camera</button>
+        <button id="reset" disabled>♻️ Reset overlay</button>
+      </div>
+
+      <div class="hint">
+        Gesti: trascina per spostare • pizzica per zoom • ruota con due dita per ruotare • doppio tap per centrare.
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const video = document.getElementById('cam');
+    const stage = document.getElementById('stage');
+    const overlay = document.getElementById('overlay');
+    const overlayImg = document.getElementById('overlayImg');
+    const statusEl = document.getElementById('status');
+
+    const fileInput = document.getElementById('file');
+    const clearBtn = document.getElementById('clearImg');
+    const startBtn = document.getElementById('start');
+    const stopBtn = document.getElementById('stop');
+    const flipBtn = document.getElementById('flip');
+    const resetBtn = document.getElementById('reset');
+
+    const opacity = document.getElementById('opacity');
+    const opOut = document.getElementById('opOut');
+
+    let currentStream = null;
+    let usingBack = true;
+
+    // --- Media helpers ---
+    async function getStream() {
+      const constraints = {
+        audio: false,
+        video: {
+          facingMode: usingBack ? { exact: 'environment' } : 'user',
+          width: { ideal: 1920 },
+          height: { ideal: 1080 }
+        }
+      };
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        return stream;
+      } catch (err) {
+        // Fallback without exact facingMode (iOS quirk)
+        const alt = {
+          audio: false,
+          video: { facingMode: usingBack ? 'environment' : 'user' }
+        };
+        return navigator.mediaDevices.getUserMedia(alt);
+      }
+    }
+
+    async function startCamera() {
+      if (!('mediaDevices' in navigator)) {
+        alert('Il tuo browser non supporta la fotocamera. Usa Safari/Chrome aggiornato su HTTPS.');
+        return;
+      }
+      stopCamera();
+      try {
+        const stream = await getStream();
+        currentStream = stream;
+        video.srcObject = stream;
+        video.setAttribute('playsinline', 'true');
+        await video.play().catch(()=>{});
+        statusEl.textContent = usingBack ? 'camera: posteriore' : 'camera: frontale';
+        startBtn.disabled = true; stopBtn.disabled = false; flipBtn.disabled = false; resetBtn.disabled = false;
+      } catch (e) {
+        console.error(e);
+        alert('Impossibile accedere alla fotocamera: ' + e.message);
+      }
+    }
+
+    function stopCamera() {
+      if (currentStream) {
+        currentStream.getTracks().forEach(t => t.stop());
+        currentStream = null;
+      }
+      video.srcObject = null;
+      statusEl.textContent = 'off';
+      startBtn.disabled = false; stopBtn.disabled = true; // keep flip state
+    }
+
+    flipBtn.addEventListener('click', async () => { usingBack = !usingBack; await startCamera(); });
+    startBtn.addEventListener('click', startCamera);
+    stopBtn.addEventListener('click', stopCamera);
+
+    // --- File handling ---
+    fileInput.addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const url = URL.createObjectURL(file);
+      overlayImg.onload = () => URL.revokeObjectURL(url);
+      overlayImg.src = url;
+      overlay.classList.remove('hidden');
+      clearBtn.disabled = false; resetTransform(true);
+    });
+
+    clearBtn.addEventListener('click', () => {
+      overlayImg.removeAttribute('src');
+      overlay.classList.add('hidden');
+      clearBtn.disabled = true; resetTransform(true);
+    });
+
+    // --- Opacity ---
+    const updateOpacity = () => {
+      const v = parseInt(opacity.value, 10);
+      overlayImg.style.opacity = (v/100).toString();
+      opOut.textContent = v + '%';
+    };
+    opacity.addEventListener('input', updateOpacity);
+    updateOpacity();
+
+    // --- Transform gestures (drag / pinch zoom / rotate) ---
+    let tState = { x: 0, y: 0, s: 1, r: 0 };
+    let gesture = { active: false, start: [], last: [] };
+
+    function applyTransform() {
+      overlay.style.transform = `translate(calc(-50% + ${tState.x}px), calc(-50% + ${tState.y}px)) scale(${tState.s}) rotate(${tState.r}deg)`;
+    }
+
+    function resetTransform(center=false) {
+      const rect = stage.getBoundingClientRect();
+      tState = { x: 0, y: 0, s: Math.min(rect.width, rect.height) / (overlayImg.naturalWidth ? overlayImg.naturalWidth : 800) * 0.75, r: 0 };
+      if (!isFinite(tState.s) || tState.s <= 0) tState.s = 1;
+      if (center) overlay.style.left = '50%';
+      applyTransform();
+    }
+
+    resetBtn.addEventListener('click', () => resetTransform(true));
+
+    // Double tap / double click to center
+    let lastTap = 0;
+    stage.addEventListener('pointerdown', (e) => {
+      const now = Date.now();
+      if (now - lastTap < 300) { // double
+        tState.x = 0; tState.y = 0; applyTransform();
+      }
+      lastTap = now;
+    });
+
+    // Pointer events on overlay for manipulation
+    const activePointers = new Map();
+    overlay.addEventListener('pointerdown', (e) => {
+      overlay.setPointerCapture(e.pointerId);
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    });
+    overlay.addEventListener('pointermove', (e) => {
+      if (!activePointers.has(e.pointerId)) return;
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const pts = [...activePointers.values()];
+      if (pts.length === 1) {
+        // drag
+        const p = pts[0];
+        const prev = gesture.last[0] || p;
+        tState.x += (p.x - prev.x);
+        tState.y += (p.y - prev.y);
+      } else if (pts.length >= 2) {
+        // pinch + rotate using first two points
+        const [p1, p2] = pts;
+        const prev1 = gesture.last[0] || p1;
+        const prev2 = gesture.last[1] || p2;
+        const dist = (a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+        const ang = (a,b)=>Math.atan2(b.y-a.y,b.x-a.x);
+        const curD = dist(p1,p2), prevD = dist(prev1,prev2);
+        if (prevD > 0) tState.s *= curD/prevD;
+        const curA = ang(p1,p2), prevA = ang(prev1,prev2);
+        tState.r += (curA - prevA) * 180/Math.PI;
+      }
+      gesture.last = pts.map(p=>({ ...p }));
+      applyTransform();
+    });
+    const cleanupPtr = (e)=>{ activePointers.delete(e.pointerId); if(activePointers.size===0) gesture.last=[]; };
+    overlay.addEventListener('pointerup', cleanupPtr);
+    overlay.addEventListener('pointercancel', cleanupPtr);
+    overlay.addEventListener('pointerleave', cleanupPtr);
+
+    // Prevent scrolling while manipulating overlay
+    overlay.addEventListener('touchmove', (e)=> e.preventDefault(), { passive:false });
+
+    // Resize handling to keep overlay reasonable
+    const ro = new ResizeObserver(()=>{ /* keep scale within sane limits */ tState.s = Math.max(0.1, Math.min(tState.s, 20)); applyTransform(); });
+    ro.observe(stage);
+
+    // Auto-start camera on user gesture when possible
+    document.addEventListener('visibilitychange', ()=>{ if (document.visibilityState==='visible' && startBtn.disabled===false) {/* noop */} });
+  </script>
+</body>
+</html>
